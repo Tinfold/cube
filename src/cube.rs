@@ -139,8 +139,8 @@ pub fn render(fb: &mut Framebuffer, rotation: Mat3, camera: &Camera, opts: &Rend
     let radius = 3.0f32.sqrt();
     let d2 = camera.distance * camera.distance;
     let silhouette = radius / (d2 - radius * radius).max(0.01).sqrt();
-    // The margin covers the half-pixel that edge lines round outward by, and
-    // keeps the silhouette from kissing the surrounding block border.
+    // The margin covers the outline stroke, which reaches a pixel past the
+    // corners it joins, and keeps the silhouette off the surrounding border.
     let fit = (w.min(h) * 0.5) * 0.95 / (camera.focal * silhouette);
     let scale = fit * opts.zoom;
 
@@ -318,6 +318,49 @@ mod tests {
                 !border_touched,
                 "cube clipped the viewport edge at angle {a}"
             );
+        }
+    }
+
+    /// The outline has to cover every fill pixel that reaches the silhouette,
+    /// or face colour spills past the border. A stroke that picks the pixel
+    /// *nearest* the edge rather than every pixel the fill can reach leaves
+    /// gaps on diagonal edges; this caught ~36% of the border leaking.
+    #[test]
+    fn outlines_seal_the_silhouette() {
+        const INK: Rgb = Rgb(18, 20, 30);
+        let mut fb = Framebuffer::new(120, 120);
+        for zoom in [0.6, 1.0] {
+            for step in 0..48 {
+                let a = step as f32 * 0.131;
+                fb.clear();
+                render(
+                    &mut fb,
+                    Mat3::rotation_x(a * 0.7) * Mat3::rotation_y(a),
+                    &Camera::default(),
+                    &RenderOptions {
+                        palette: 0,
+                        wireframe_only: false,
+                        show_edges: true,
+                        zoom,
+                    },
+                );
+                for y in 1..fb.height() - 1 {
+                    for x in 1..fb.width() - 1 {
+                        let Some(c) = fb.get(x, y) else { continue };
+                        let on_silhouette = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(
+                            |&(dx, dy): &(i32, i32)| {
+                                fb.get((x as i32 + dx) as usize, (y as i32 + dy) as usize)
+                                    .is_none()
+                            },
+                        );
+                        assert!(
+                            !on_silhouette || c == INK,
+                            "face colour {c:?} spills past the outline at \
+                             ({x}, {y}), angle {a}, zoom {zoom}"
+                        );
+                    }
+                }
+            }
         }
     }
 

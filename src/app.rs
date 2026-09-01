@@ -13,7 +13,7 @@ use ratatui::widgets::Widget;
 
 use crate::cube::{self, Camera, PALETTES, RenderOptions};
 use crate::math::{Mat3, Vec3, vec3};
-use crate::raster::{Framebuffer, Rgb, UPPER_HALF_BLOCK};
+use crate::raster::{Framebuffer, LOWER_HALF_BLOCK, Rgb, UPPER_HALF_BLOCK};
 
 /// Idle tumble, in radians per second, about each axis.
 const IDLE_SPIN: Vec3 = vec3(0.35, 0.62, 0.14);
@@ -207,29 +207,43 @@ impl Widget for &mut App {
             for col in 0..area.width {
                 let top = self.fb.get(col as usize, row as usize * 2);
                 let bottom = self.fb.get(col as usize, row as usize * 2 + 1);
-                if top.is_none() && bottom.is_none() {
+                let Some((ch, fg, bg)) = blit(top, bottom) else {
                     continue; // let the background show through
-                }
+                };
                 if let Some(cell) = buf.cell_mut((area.x + col, area.y + row)) {
-                    cell.set_char(UPPER_HALF_BLOCK)
-                        .set_fg(to_color(top))
-                        .set_bg(to_color(bottom));
+                    cell.set_char(ch).set_fg(fg).set_bg(bg);
                 }
             }
         }
     }
 }
 
-fn to_color(px: Option<Rgb>) -> Color {
-    match px {
-        Some(Rgb(r, g, b)) => Color::Rgb(r, g, b),
-        None => Color::Reset,
+/// Choose the glyph and colours for one cell from its two stacked pixels.
+///
+/// Whichever half is painted supplies the *foreground*: leaving a half
+/// block's foreground unset would draw it in the terminal's default
+/// foreground -- a white fringe along the cube's silhouette on a dark
+/// terminal -- so a lone bottom pixel flips the cell to `▄` rather than
+/// asking `▀` to stand in for it. The empty half is left as plain background
+/// so whatever is behind the cube shows through.
+fn blit(top: Option<Rgb>, bottom: Option<Rgb>) -> Option<(char, Color, Color)> {
+    match (top, bottom) {
+        (Some(t), Some(b)) => Some((UPPER_HALF_BLOCK, to_color(t), to_color(b))),
+        (Some(t), None) => Some((UPPER_HALF_BLOCK, to_color(t), Color::Reset)),
+        (None, Some(b)) => Some((LOWER_HALF_BLOCK, to_color(b), Color::Reset)),
+        (None, None) => None,
     }
+}
+
+fn to_color(px: Rgb) -> Color {
+    let Rgb(r, g, b) = px;
+    Color::Rgb(r, g, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::Vertex;
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -410,6 +424,72 @@ mod tests {
         (&mut app).render(tiny, &mut Buffer::empty(tiny));
         let empty = Rect::new(0, 0, 0, 0);
         (&mut app).render(empty, &mut Buffer::empty(empty));
+    }
+
+    /// A half block whose foreground is unset renders in the terminal's
+    /// default foreground -- a white fringe along the silhouette on a dark
+    /// terminal. Every painted cell must carry an explicit colour.
+    #[test]
+    fn painted_cells_never_leave_the_glyph_colour_to_the_terminal() {
+        let mut app = App::new();
+        let area = Rect::new(0, 0, 60, 30);
+        for step in 0..24 {
+            app.tick(Duration::from_millis(90));
+            let mut buf = Buffer::empty(area);
+            (&mut app).render(area, &mut buf);
+            for cell in buf.content() {
+                if cell.symbol() == " " {
+                    continue;
+                }
+                assert!(
+                    matches!(cell.fg, Color::Rgb(..)),
+                    "step {step}: {:?} painted with fg {:?}",
+                    cell.symbol(),
+                    cell.fg
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_bottom_pixel_uses_the_lower_half_block() {
+        let mut app = App::new();
+        let area = Rect::new(0, 0, 4, 2);
+        let mut buf = Buffer::empty(area);
+        (&mut app).render(area, &mut buf); // sizes the framebuffer to the area
+
+        // Paint one pixel on the bottom half of cell (1, 0) and nothing else.
+        app.fb.clear();
+        app.fb.triangle(
+            Vertex {
+                x: 1.0,
+                y: 1.0,
+                inv_z: 1.0,
+            },
+            Vertex {
+                x: 2.0,
+                y: 1.0,
+                inv_z: 1.0,
+            },
+            Vertex {
+                x: 1.0,
+                y: 2.0,
+                inv_z: 1.0,
+            },
+            Rgb(10, 20, 30),
+        );
+        let (top, bottom) = (app.fb.get(1, 0), app.fb.get(1, 1));
+        assert!(
+            top.is_none() && bottom == Some(Rgb(10, 20, 30)),
+            "probe setup"
+        );
+
+        let cell = &mut buf[(1, 0)];
+        let (ch, fg, bg) = blit(top, bottom).expect("cell should be painted");
+        cell.set_char(ch).set_fg(fg).set_bg(bg);
+        assert_eq!(cell.symbol(), "\u{2584}");
+        assert_eq!(cell.fg, Color::Rgb(10, 20, 30));
+        assert_eq!(cell.bg, Color::Reset, "the empty half stays background");
     }
 
     #[test]

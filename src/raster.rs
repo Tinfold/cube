@@ -4,8 +4,16 @@
 //! split into two stacked pixels drawn with `▀` (upper half block): the top
 //! pixel becomes the foreground colour, the bottom pixel the background. That
 //! buys double the vertical resolution and near-square pixels.
+//!
+//! When only the *bottom* pixel is painted, the cell flips to `▄` instead, so
+//! the unpainted half is the (untouched) background rather than a glyph in the
+//! terminal's default foreground.
 
 pub const UPPER_HALF_BLOCK: char = '▀';
+pub const LOWER_HALF_BLOCK: char = '▄';
+
+/// How far, in pixels, an outline stroke reaches from its centreline.
+const LINE_RADIUS: f32 = 0.9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -126,39 +134,46 @@ impl Framebuffer {
         }
     }
 
-    /// Depth-tested Bresenham line, biased slightly toward the camera so it
-    /// sits on top of the faces it outlines instead of z-fighting them.
+    /// Depth-tested stroke along `a`-`b`, biased slightly toward the camera so
+    /// it sits on top of the faces it outlines instead of z-fighting them.
+    ///
+    /// Every pixel whose centre falls within `LINE_RADIUS` of the segment is
+    /// painted -- the same centre-in-the-shape rule `triangle` fills by, which
+    /// is what keeps an outline aligned with the fill it borders. A Bresenham
+    /// walk instead picks the single pixel *nearest* the line per step, and on
+    /// a diagonal edge that lands inside the face often enough to leave the
+    /// fill's outermost pixels bare, spilling colour past the outline.
     pub fn line(&mut self, a: Vertex, b: Vertex, color: Rgb, depth_bias: f32) {
-        let (x0, y0) = (a.x.round() as isize, a.y.round() as isize);
-        let (x1, y1) = (b.x.round() as isize, b.y.round() as isize);
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let steps = dx.max(-dy).max(1) as f32;
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len2 = dx * dx + dy * dy;
+        let r = LINE_RADIUS;
 
-        let (mut x, mut y) = (x0, y0);
-        let mut err = dx + dy;
-        let mut step = 0.0f32;
-        loop {
-            if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
-                let t = step / steps;
+        let min_x = (a.x.min(b.x) - r).floor().max(0.0) as usize;
+        let min_y = (a.y.min(b.y) - r).floor().max(0.0) as usize;
+        let max_x = ((a.x.max(b.x) + r).ceil() as isize).min(self.width as isize - 1);
+        let max_y = ((a.y.max(b.y) + r).ceil() as isize).min(self.height as isize - 1);
+        if max_x < min_x as isize || max_y < min_y as isize {
+            return;
+        }
+
+        for y in min_y..=max_y as usize {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x as usize {
+                let px = x as f32 + 0.5;
+                // Nearest point on the segment, clamped to it so the ends cap
+                // round instead of running on forever.
+                let t = if len2 <= f32::EPSILON {
+                    0.0
+                } else {
+                    (((px - a.x) * dx + (py - a.y) * dy) / len2).clamp(0.0, 1.0)
+                };
+                let (nx, ny) = (px - (a.x + dx * t), py - (a.y + dy * t));
+                if nx * nx + ny * ny > r * r {
+                    continue;
+                }
                 let inv_z = a.inv_z + (b.inv_z - a.inv_z) * t + depth_bias;
-                self.plot(x as usize, y as usize, inv_z, color);
+                self.plot(x, y, inv_z, color);
             }
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
-            step += 1.0;
         }
     }
 }
@@ -257,6 +272,38 @@ mod tests {
         assert_eq!(fb.get(0, 0), Some(Rgb(4, 5, 6)));
         assert_eq!(fb.get(7, 7), Some(Rgb(4, 5, 6)));
         fb.line(v(-20.0, -20.0), v(-5.0, -5.0), Rgb(1, 1, 1), 0.0); // fully offscreen
+    }
+
+    /// A stroke laid along a fill's edge must cover every pixel the fill put
+    /// there -- not just the pixels nearest the ideal line.
+    #[test]
+    fn line_covers_the_fill_pixels_along_the_edge_it_traces() {
+        let mut fb = Framebuffer::new(32, 24);
+        // A shallow diagonal: the case where nearest-pixel stepping and
+        // centre-in-the-triangle coverage disagree most.
+        let (top_l, top_r, bottom) = (v(2.0, 2.5), v(29.0, 10.5), v(2.0, 21.0));
+        fb.triangle(top_l, top_r, bottom, Rgb(200, 80, 80));
+        fb.line(top_l, top_r, Rgb(0, 0, 0), 0.01);
+
+        for x in 3..28 {
+            let top = (0..fb.height()).find(|&y| fb.get(x, y).is_some());
+            let y = top.unwrap_or_else(|| panic!("column {x} is empty"));
+            assert_eq!(
+                fb.get(x, y),
+                Some(Rgb(0, 0, 0)),
+                "fill reaches past the stroke at column {x}, row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_stays_a_thin_stroke() {
+        let mut fb = Framebuffer::new(16, 16);
+        fb.line(v(1.0, 8.5), v(14.0, 8.5), Rgb(7, 7, 7), 0.0);
+        for x in 2..14 {
+            let painted = (0..16).filter(|&y| fb.get(x, y).is_some()).count();
+            assert_eq!(painted, 1, "column {x} is {painted} pixels thick");
+        }
     }
 
     #[test]
